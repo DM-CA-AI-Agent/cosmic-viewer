@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cosmic_config::{ConfigSet, CosmicConfigEntry};
-use cosmic_gpui::{MenuState, TextInput, TextInputEvent};
+use cosmic_gpui::{Hsv, MenuState, TextInput, TextInputEvent};
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
@@ -20,7 +20,9 @@ use viewer_core::{
     NavState, get_image_dir, image_mime_type, load_image, load_thumbnail, read_dpi, scan_dir,
 };
 
-use crate::edit::{Brush, History, Lettering, Op, Point, Shape, apply, point};
+use crate::edit::{
+    self, Align, Bounds, Brush, History, Lettering, Op, Point, Shape, TextStyle, apply, point,
+};
 use crate::viewport::{self, Area, Grip, Ratio, View, Zoom};
 use crate::{fl, system};
 
@@ -36,6 +38,11 @@ pub const COLORS: [[u8; 4]; 6] = [
     [0, 0, 255, 255],
     [0, 0, 0, 255],
 ];
+fn hsv_of(color: [u8; 4]) -> Hsv {
+    let [r, g, b, _] = color.map(|c| f32::from(c) / 255.0);
+    Hsv::from_rgb(r, g, b)
+}
+
 pub const WIDTHS: [f32; 5] = [2.0, 4.0, 8.0, 16.0, 32.0];
 pub const TEXT_SIZES: [f32; 5] = [16.0, 24.0, 32.0, 48.0, 72.0];
 
@@ -45,14 +52,32 @@ pub enum Tool {
     Highlighter,
     Text,
     Shape(Shape),
+    /// Drags shapes and text already drawn.
+    Move,
 }
 
 /// Something being dragged out with the pointer.
 pub enum Drag {
-    Pan { from: (f32, f32), pan: (f32, f32) },
-    Crop { grip: Grip, from: Point, area: Area },
+    Pan {
+        from: (f32, f32),
+        pan: (f32, f32),
+    },
+    Crop {
+        grip: Grip,
+        from: Point,
+        area: Area,
+    },
     Stroke(Vec<Point>),
-    Shape { start: Point, end: Point },
+    Shape {
+        start: Point,
+        end: Point,
+    },
+    Move {
+        index: usize,
+        bounds: Bounds,
+        from: Point,
+        to: Point,
+    },
 }
 
 pub enum Mode {
@@ -175,6 +200,14 @@ pub struct Viewer {
     pub text_size: f32,
     pub bold: bool,
     pub italic: bool,
+    pub underline: bool,
+    pub align: Align,
+    /// The font for text, or the default sans serif.
+    pub family: Option<String>,
+    pub families: Vec<String>,
+    pub picking_color: bool,
+    /// Held while the picker is open, so greys keep their hue.
+    pub hsv: Hsv,
     pub text_input: Entity<TextInput>,
     /// Where the text being typed will go.
     pub text_at: Option<Point>,
@@ -217,6 +250,8 @@ impl Viewer {
             color.map(|channel| (channel.clamp(0.0, 1.0) * 255.0).round() as u8)
         });
         let show_sidebar = config.show_navbar && start.is_dir();
+        let lettering = Lettering::default();
+        let families = lettering.families();
         let mut viewer = Self {
             runtime,
             config_handler,
@@ -228,7 +263,7 @@ impl Viewer {
             loading: None,
             error: None,
             history: History::default(),
-            lettering: Lettering::default(),
+            lettering,
             view: View::default(),
             mode: Mode::Browse,
             drag: None,
@@ -238,6 +273,12 @@ impl Viewer {
             text_size: 32.0,
             bold: false,
             italic: false,
+            underline: false,
+            align: Align::default(),
+            family: None,
+            families,
+            picking_color: false,
+            hsv: hsv_of(color),
             text_input,
             text_at: None,
             panel: None,
@@ -546,7 +587,7 @@ impl Viewer {
             return;
         };
         let mut working = picture.original.clone();
-        for op in self.history.ops() {
+        for op in &edit::resolved(self.history.ops()) {
             apply(op, &mut working, &mut self.lettering);
         }
         picture.working = working;
@@ -557,6 +598,12 @@ impl Viewer {
         let Some(picture) = &mut self.picture else {
             return;
         };
+        // A move redraws from the start; anything else draws on top.
+        if matches!(op, Op::Move { .. }) {
+            self.history.push(op);
+            self.rebuild(cx);
+            return;
+        }
         apply(&op, &mut picture.working, &mut self.lettering);
         self.history.push(op);
         self.refresh(cx);
@@ -584,6 +631,10 @@ impl Viewer {
         if let Some(op) = self.history.redo()
             && let Some(picture) = &mut self.picture
         {
+            if matches!(op, Op::Move { .. }) {
+                self.rebuild(cx);
+                return;
+            }
             apply(&op, &mut picture.working, &mut self.lettering);
             self.refresh(cx);
         }
@@ -664,10 +715,23 @@ impl Viewer {
     }
 
     pub fn set_color(&mut self, color: [u8; 4], cx: &mut Context<Self>) {
+        self.hsv = hsv_of(color);
         self.color = color;
         self.config.last_color = Some(color.map(|c| f32::from(c) / 255.0));
         self.save_config("last_color", self.config.last_color);
         cx.notify();
+    }
+
+    /// Follows the colour picker; `settled` also remembers the colour.
+    pub fn pick_color(&mut self, hsv: Hsv, settled: bool, cx: &mut Context<Self>) {
+        let [r, g, b] = hsv.to_rgb().map(|c| (c * 255.0).round() as u8);
+        if settled {
+            self.set_color([r, g, b, 255], cx);
+        } else {
+            self.color = [r, g, b, 255];
+            cx.notify();
+        }
+        self.hsv = hsv;
     }
 
     pub fn place_text(&mut self, cx: &mut Context<Self>) {
@@ -682,9 +746,14 @@ impl Viewer {
                     at,
                     content,
                     color: self.color,
-                    size: self.text_size,
-                    bold: self.bold,
-                    italic: self.italic,
+                    style: TextStyle {
+                        size: self.text_size,
+                        bold: self.bold,
+                        italic: self.italic,
+                        underline: self.underline,
+                        align: self.align,
+                        family: self.family.clone(),
+                    },
                 },
                 cx,
             );
@@ -733,6 +802,18 @@ impl Viewer {
                     start: image,
                     end: image,
                 }),
+                Tool::Move => {
+                    let original = picture.original.dimensions();
+                    let original = (original.0 as f32, original.1 as f32);
+                    edit::pick(self.history.ops(), original, image, &mut self.lettering).map(
+                        |(index, bounds)| Drag::Move {
+                            index,
+                            bounds,
+                            from: image,
+                            to: image,
+                        },
+                    )
+                }
                 Tool::Text => {
                     self.place_text(cx);
                     self.text_at = Some(image);
@@ -775,6 +856,7 @@ impl Viewer {
                 }
             }
             Some(Drag::Shape { end, .. }) => *end = image,
+            Some(Drag::Move { to, .. }) => *to = image,
         }
         cx.notify();
     }
@@ -809,6 +891,16 @@ impl Viewer {
                         },
                         cx,
                     );
+                }
+            }
+            Some(Drag::Move {
+                index, from, to, ..
+            }) if from != to => {
+                if let Some(picture) = &self.picture {
+                    let (width, height) = picture.original.dimensions();
+                    let original = (width as f32, height as f32);
+                    let op = edit::movement(self.history.ops(), original, index, from, to);
+                    self.commit(op, cx);
                 }
             }
             _ => {}

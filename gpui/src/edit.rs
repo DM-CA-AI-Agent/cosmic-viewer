@@ -5,7 +5,7 @@
 //! they are replayed in order, so a later crop or rotation never has to move an
 //! earlier stroke.
 
-use cosmic_text::{Attrs, Buffer, FontSystem, Metrics, Shaping, Style, SwashCache, Weight};
+use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style, SwashCache, Weight};
 use image::{RgbaImage, imageops};
 use tiny_skia::{FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
@@ -52,6 +52,39 @@ pub enum Brush {
     Highlighter,
 }
 
+/// Which part of a line of text sits where it was clicked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Align {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+impl Align {
+    pub const ALL: [Self; 3] = [Self::Left, Self::Center, Self::Right];
+
+    /// How far left of the clicked point a line `width` wide begins.
+    fn shift(self, width: f32) -> f32 {
+        match self {
+            Self::Left => 0.0,
+            Self::Center => width / 2.0,
+            Self::Right => width,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TextStyle {
+    pub size: f32,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub align: Align,
+    /// `None` for the default sans serif.
+    pub family: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
     RotateLeft,
@@ -79,9 +112,13 @@ pub enum Op {
         at: Point,
         content: String,
         color: [u8; 4],
-        size: f32,
-        bold: bool,
-        italic: bool,
+        style: TextStyle,
+    },
+    /// Shifts the shape or text made by an earlier op. `by` is in the
+    /// coordinates that op was made in.
+    Move {
+        target: usize,
+        by: Point,
     },
 }
 
@@ -261,49 +298,122 @@ impl Default for Lettering {
 }
 
 impl Lettering {
-    #[allow(clippy::too_many_arguments)]
+    /// The font families that can be chosen, in order.
+    pub fn families(&self) -> Vec<String> {
+        let mut families: Vec<String> = self
+            .fonts
+            .db()
+            .faces()
+            .filter_map(|face| face.families.first().map(|(name, _)| name.clone()))
+            .collect();
+        families.sort();
+        families.dedup();
+        families
+    }
+
+    fn lay_out(&mut self, content: &str, style: &TextStyle) -> Buffer {
+        let metrics = Metrics::new(style.size, style.size * LINE_HEIGHT);
+        let mut buffer = Buffer::new(&mut self.fonts, metrics);
+        buffer.set_size(None, None);
+        let mut attrs = Attrs::new()
+            .weight(if style.bold {
+                Weight::BOLD
+            } else {
+                Weight::NORMAL
+            })
+            .style(if style.italic {
+                Style::Italic
+            } else {
+                Style::Normal
+            });
+        if let Some(family) = &style.family {
+            attrs = attrs.family(Family::Name(family));
+        }
+        buffer.set_text(content, &attrs, Shaping::Advanced, None);
+        buffer.shape_until_scroll(&mut self.fonts, false);
+        buffer
+    }
+
+    /// The area the text covers when put at `at`.
+    pub fn bounds(&mut self, at: Point, content: &str, style: &TextStyle) -> Bounds {
+        let buffer = self.lay_out(content, style);
+        let mut width = 0.0_f32;
+        let mut height = style.size * LINE_HEIGHT;
+        for run in buffer.layout_runs() {
+            width = width.max(run.line_w);
+            height = height.max(run.line_top + run.line_height);
+        }
+        let left = at.x - style.align.shift(width);
+        Bounds {
+            min: point(left, at.y),
+            max: point(left + width, at.y + height),
+        }
+    }
+
     fn write(
         &mut self,
         image: &mut RgbaImage,
         at: Point,
         content: &str,
         color: [u8; 4],
-        size: f32,
-        bold: bool,
-        italic: bool,
+        style: &TextStyle,
     ) {
-        if content.is_empty() || size <= 0.0 {
+        if content.is_empty() || style.size <= 0.0 {
             return;
         }
-        let metrics = Metrics::new(size, size * LINE_HEIGHT);
-        let mut buffer = Buffer::new(&mut self.fonts, metrics);
-        buffer.set_size(None, None);
-        let attrs = Attrs::new()
-            .weight(if bold { Weight::BOLD } else { Weight::NORMAL })
-            .style(if italic { Style::Italic } else { Style::Normal });
-        buffer.set_text(content, &attrs, Shaping::Advanced, None);
+        let buffer = self.lay_out(content, style);
         let (width, height) = (i64::from(image.width()), i64::from(image.height()));
-        let (left, top) = (at.x.round() as i64, at.y.round() as i64);
         let ink = cosmic_text::Color::rgba(color[0], color[1], color[2], color[3]);
-        buffer.draw(
-            &mut self.fonts,
-            &mut self.glyphs,
-            ink,
-            |x, y, w, h, pixel| {
-                for dy in 0..i64::from(h) {
-                    for dx in 0..i64::from(w) {
-                        let px = left + i64::from(x) + dx;
-                        let py = top + i64::from(y) + dy;
-                        if (0..width).contains(&px) && (0..height).contains(&py) {
-                            blend(
-                                &mut image.get_pixel_mut(px as u32, py as u32).0,
-                                pixel.as_rgba(),
-                            );
-                        }
+        let thickness = (style.size / 14.0).max(1.0).round() as i64;
+        for run in buffer.layout_runs() {
+            // Each line is placed against the clicked point by itself.
+            let left = (at.x - style.align.shift(run.line_w)).round() as i64;
+            let top = at.y.round() as i64;
+            let mut fill = |x: i64, y: i64, w: i64, h: i64, color: [u8; 4]| {
+                for py in y.max(0)..(y + h).min(height) {
+                    for px in x.max(0)..(x + w).min(width) {
+                        blend(&mut image.get_pixel_mut(px as u32, py as u32).0, color);
                     }
                 }
-            },
-        );
+            };
+            for glyph in run.glyphs {
+                let physical = glyph.physical((left as f32, top as f32 + run.line_y), 1.0);
+                self.glyphs
+                    .with_pixels(&mut self.fonts, physical.cache_key, ink, |x, y, pixel| {
+                        fill(
+                            i64::from(physical.x + x),
+                            i64::from(physical.y + y),
+                            1,
+                            1,
+                            pixel.as_rgba(),
+                        );
+                    });
+            }
+            if style.underline {
+                let below = top + (run.line_y + style.size * 0.1).round() as i64;
+                fill(left, below, run.line_w.ceil() as i64, thickness, color);
+            }
+        }
+    }
+}
+
+/// A rectangle by two opposite corners.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bounds {
+    pub min: Point,
+    pub max: Point,
+}
+
+impl Bounds {
+    fn new(a: Point, b: Point) -> Self {
+        Self {
+            min: point(a.x.min(b.x), a.y.min(b.y)),
+            max: point(a.x.max(b.x), a.y.max(b.y)),
+        }
+    }
+
+    fn contains(self, at: Point) -> bool {
+        (self.min.x..=self.max.x).contains(&at.x) && (self.min.y..=self.max.y).contains(&at.y)
     }
 }
 
@@ -348,10 +458,117 @@ pub fn apply(op: &Op, image: &mut RgbaImage, lettering: &mut Lettering) {
             at,
             content,
             color,
-            size,
-            bold,
-            italic,
-        } => lettering.write(image, *at, content, *color, *size, *bold, *italic),
+            style,
+        } => lettering.write(image, *at, content, *color, style),
+        // Its effect is already in the ops `resolved` hands out.
+        Op::Move { .. } => {}
+    }
+}
+
+/// `ops` with every move carried out on the op it shifts.
+pub fn resolved(ops: &[Op]) -> Vec<Op> {
+    let mut out = ops.to_vec();
+    for op in ops {
+        let &Op::Move { target, by } = op else {
+            continue;
+        };
+        let shift = |p: &mut Point| *p = point(p.x + by.x, p.y + by.y);
+        match out.get_mut(target) {
+            Some(Op::Shape { start, end, .. }) => {
+                shift(start);
+                shift(end);
+            }
+            Some(Op::Text { at, .. }) => shift(at),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The size of the image as each op finds it.
+fn sizes(ops: &[Op], mut size: (f32, f32)) -> Vec<(f32, f32)> {
+    ops.iter()
+        .map(|op| {
+            let before = size;
+            match op {
+                Op::RotateLeft | Op::RotateRight => size = (size.1, size.0),
+                Op::Crop { width, height, .. } => size = (*width as f32, *height as f32),
+                _ => {}
+            }
+            before
+        })
+        .collect()
+}
+
+/// Where a point of the finished picture was when the op at `index` drew.
+fn back(ops: &[Op], original: (f32, f32), index: usize, mut at: Point) -> Point {
+    let sizes = sizes(ops, original);
+    for (op, size) in ops.iter().zip(sizes).skip(index + 1).rev() {
+        at = match op {
+            Op::RotateLeft => point(size.0 - at.y, at.x),
+            Op::RotateRight => point(at.y, size.1 - at.x),
+            Op::Crop { x, y, .. } => point(at.x + *x as f32, at.y + *y as f32),
+            _ => at,
+        };
+    }
+    at
+}
+
+/// Where a point the op at `index` drew ends up in the finished picture.
+fn forward(ops: &[Op], original: (f32, f32), index: usize, mut at: Point) -> Point {
+    let sizes = sizes(ops, original);
+    for (op, size) in ops.iter().zip(sizes).skip(index + 1) {
+        at = match op {
+            Op::RotateLeft => point(at.y, size.0 - at.x),
+            Op::RotateRight => point(size.1 - at.y, at.x),
+            Op::Crop { x, y, .. } => point(at.x - *x as f32, at.y - *y as f32),
+            _ => at,
+        };
+    }
+    at
+}
+
+/// The topmost shape or text under `at`, and where it shows in the picture.
+/// Freehand strokes stay where they were drawn.
+pub fn pick(
+    ops: &[Op],
+    original: (f32, f32),
+    at: Point,
+    lettering: &mut Lettering,
+) -> Option<(usize, Bounds)> {
+    let moved = resolved(ops);
+    for (index, op) in moved.iter().enumerate().rev() {
+        let (bounds, reach) = match op {
+            Op::Shape {
+                start, end, width, ..
+            } => (Bounds::new(*start, *end), width.max(4.0)),
+            Op::Text {
+                at, content, style, ..
+            } => (lettering.bounds(*at, content, style), 0.0),
+            _ => continue,
+        };
+        let padded = Bounds {
+            min: point(bounds.min.x - reach, bounds.min.y - reach),
+            max: point(bounds.max.x + reach, bounds.max.y + reach),
+        };
+        if padded.contains(back(ops, original, index, at)) {
+            let shown = Bounds::new(
+                forward(ops, original, index, bounds.min),
+                forward(ops, original, index, bounds.max),
+            );
+            return Some((index, shown));
+        }
+    }
+    None
+}
+
+/// The move that drags the op at `index` from `from` to `to` on screen.
+pub fn movement(ops: &[Op], original: (f32, f32), index: usize, from: Point, to: Point) -> Op {
+    let from = back(ops, original, index, from);
+    let to = back(ops, original, index, to);
+    Op::Move {
+        target: index,
+        by: point(to.x - from.x, to.y - from.y),
     }
 }
 
@@ -466,6 +683,82 @@ mod tests {
         assert_eq!(paths.len(), 2);
         assert_eq!(paths[0].points[1], point(88.0, 0.0));
         assert!(paths[1].fill);
+    }
+
+    fn block() -> Op {
+        Op::Shape {
+            shape: Shape::Block,
+            start: point(2.0, 2.0),
+            end: point(8.0, 6.0),
+            color: RED,
+            width: 2.0,
+        }
+    }
+
+    #[test]
+    fn a_shape_moved_after_a_turn_and_a_crop_follows_the_pointer() {
+        let original = (40.0, 20.0);
+        let mut lettering = Lettering::default();
+        let ops = vec![
+            block(),
+            Op::RotateRight,
+            Op::Crop {
+                x: 4,
+                y: 0,
+                width: 16,
+                height: 30,
+            },
+        ];
+        // The block's middle, (5, 4), is at (16, 5) turned and (12, 5) cropped.
+        let at = point(12.0, 5.0);
+        let (index, bounds) = pick(&ops, original, at, &mut lettering).unwrap();
+        assert_eq!(index, 0);
+        assert!(bounds.contains(at), "{bounds:?}");
+        let moved = movement(&ops, original, index, at, point(12.0, 25.0));
+        let mut ops = ops;
+        ops.push(moved);
+        let image = run(&resolved(&ops));
+        assert_eq!(image.get_pixel(12, 25).0, RED);
+        assert_eq!(*image.get_pixel(12, 5), WHITE);
+        assert!(pick(&ops, original, at, &mut lettering).is_none());
+        assert_eq!(
+            pick(&ops, original, point(12.0, 25.0), &mut lettering).map(|hit| hit.0),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn text_sits_against_its_point_as_aligned() {
+        let mut lettering = Lettering::default();
+        let mut style = TextStyle {
+            size: 16.0,
+            ..TextStyle::default()
+        };
+        let at = point(100.0, 10.0);
+        let left = lettering.bounds(at, "hello", &style);
+        style.align = Align::Right;
+        let right = lettering.bounds(at, "hello", &style);
+        assert_eq!((left.min.x, right.max.x), (100.0, 100.0));
+        assert!(left.max.x > 100.0 && right.min.x < 100.0);
+    }
+
+    #[test]
+    fn underlining_draws_below_the_letters() {
+        let ink = |underline| {
+            let style = TextStyle {
+                size: 14.0,
+                underline,
+                ..TextStyle::default()
+            };
+            let image = run(&[Op::Text {
+                at: point(0.0, 0.0),
+                content: "  .".into(),
+                color: RED,
+                style,
+            }]);
+            image.pixels().filter(|pixel| **pixel != WHITE).count()
+        };
+        assert!(ink(true) > ink(false) + 5);
     }
 
     #[test]

@@ -3,8 +3,9 @@
 use std::sync::Arc;
 
 use cosmic_gpui::{
-    Button, ButtonKind, CosmicTheme, MenuEntry, body, caption, card, context_menu, header_bar,
-    heading, menu_bar, radius, resize_edges, rgba, spinner, switch, title4, window_frame,
+    Button, ButtonKind, ColorPicker, CosmicTheme, Dropdown, MenuEntry, about, body, caption, card,
+    context_menu, header_bar, heading, menu_bar, radius, resize_edges, rgba, spinner, switch,
+    title4, window_frame,
 };
 use gpui::{
     AnyElement, App, Bounds, ContentMask, Context, Corners, CursorStyle, DispatchPhase, Entity,
@@ -14,7 +15,7 @@ use gpui::{
 };
 
 use crate::app::{COLORS, Dialog, Drag, Leave, Mode, Panel, TEXT_SIZES, Tool, Viewer, WIDTHS};
-use crate::edit::{self, Brush, Shape};
+use crate::edit::{self, Align, Brush, Shape};
 use crate::viewport::{self, Area, Ratio, Zoom};
 use crate::{actions, fl};
 
@@ -198,6 +199,27 @@ fn preview(viewer: &Viewer, placed: Area, image: (f32, f32), window: &mut Window
             viewer.color,
             viewer.width,
         ),
+        // The shape or text being dragged shows as a box where it will land.
+        (
+            Some(Drag::Move {
+                bounds, from, to, ..
+            }),
+            _,
+        ) => {
+            let shift = (to.x - from.x, to.y - from.y);
+            let at = |x: f32, y: f32| edit::point(x + shift.0, y + shift.1);
+            let path = edit::Path {
+                points: vec![
+                    at(bounds.min.x, bounds.min.y),
+                    at(bounds.max.x, bounds.min.y),
+                    at(bounds.max.x, bounds.max.y),
+                    at(bounds.min.x, bounds.max.y),
+                ],
+                closed: true,
+                fill: false,
+            };
+            (vec![path], viewer.color, 1.0 / scale)
+        }
         _ => return,
     };
     for path in paths {
@@ -555,6 +577,7 @@ fn toolbar(viewer: &Viewer, entity: &Entity<Viewer>, cx: &App) -> AnyElement {
                     Tool::Highlighter,
                 ))
                 .child(choose(("tool", 2), fl!("text-tool"), Tool::Text))
+                .child(choose(("tool", 3), fl!("toolbar-select"), Tool::Move))
                 .children(Shape::ALL.into_iter().enumerate().map(|(index, shape)| {
                     choose(("shape", index), shape_label(shape), Tool::Shape(shape))
                 }));
@@ -580,7 +603,17 @@ fn toolbar(viewer: &Viewer, entity: &Entity<Viewer>, cx: &App) -> AnyElement {
                     .cursor_pointer()
                     .on_click(on(entity, move |v, _, cx| v.set_color(choice, cx)))
             });
-            let mut options = tool_row().children(swatches).child(div().w(px(12.0)));
+            let mut options = tool_row()
+                .children(swatches)
+                .child(
+                    button(("custom-color", 0), fl!("color-custom"))
+                        .selected(viewer.picking_color)
+                        .on_click(on(entity, |v, _, cx| {
+                            v.picking_color = !v.picking_color;
+                            cx.notify();
+                        })),
+                )
+                .child(div().w(px(12.0)));
             if viewer.tool == Tool::Text {
                 options = options
                     .children(TEXT_SIZES.into_iter().enumerate().map(|(index, choice)| {
@@ -606,8 +639,25 @@ fn toolbar(viewer: &Viewer, entity: &Entity<Viewer>, cx: &App) -> AnyElement {
                                 v.italic = !v.italic;
                                 cx.notify();
                             })),
-                    );
-            } else {
+                    )
+                    .child(
+                        button(("underline", 0), "U".into())
+                            .selected(viewer.underline)
+                            .on_click(on(entity, |v, _, cx| {
+                                v.underline = !v.underline;
+                                cx.notify();
+                            })),
+                    )
+                    .children(Align::ALL.into_iter().enumerate().map(|(index, choice)| {
+                        button(("align", index), align_label(choice))
+                            .selected(viewer.align == choice)
+                            .on_click(on(entity, move |v, _, cx| {
+                                v.align = choice;
+                                cx.notify();
+                            }))
+                    }))
+                    .child(font_choice(viewer, entity));
+            } else if viewer.tool != Tool::Move {
                 options =
                     options.children(WIDTHS.into_iter().enumerate().map(|(index, choice)| {
                         button(("width", index), format!("{choice:.0} px"))
@@ -628,9 +678,57 @@ fn toolbar(viewer: &Viewer, entity: &Entity<Viewer>, cx: &App) -> AnyElement {
                 .flex_col()
                 .child(tools)
                 .child(options)
+                .children(viewer.picking_color.then(|| color_picker(viewer, entity)))
                 .into_any_element()
         }
     }
+}
+
+fn align_label(align: Align) -> String {
+    match align {
+        Align::Left => fl!("text-align-left"),
+        Align::Center => fl!("text-align-center"),
+        Align::Right => fl!("text-align-right"),
+    }
+}
+
+fn font_choice(viewer: &Viewer, entity: &Entity<Viewer>) -> Dropdown {
+    let labels = std::iter::once(fl!("text-font-default"))
+        .chain(viewer.families.iter().cloned())
+        .collect();
+    let selected = match &viewer.family {
+        None => Some(0),
+        Some(family) => viewer
+            .families
+            .iter()
+            .position(|each| each == family)
+            .map(|index| index + 1),
+    };
+    let entity = entity.clone();
+    Dropdown::new("font", labels, selected, move |index, _, cx| {
+        let index = *index;
+        entity.update(cx, |v, cx| {
+            v.family = index
+                .checked_sub(1)
+                .and_then(|index| v.families.get(index).cloned());
+            cx.notify();
+        });
+    })
+}
+
+fn color_picker(viewer: &Viewer, entity: &Entity<Viewer>) -> gpui::Div {
+    let (change, release) = (entity.clone(), entity.clone());
+    let picker = ColorPicker::new(
+        "annotation-color",
+        viewer.hsv,
+        move |hsv, _, cx| change.update(cx, |v, cx| v.pick_color(hsv, false, cx)),
+        move |hsv, _, cx| release.update(cx, |v, cx| v.pick_color(hsv, true, cx)),
+    );
+    div()
+        .flex()
+        .justify_center()
+        .pb(px(6.0))
+        .child(div().w(px(280.0)).child(picker))
 }
 
 fn row_of(label: String, control: impl IntoElement) -> gpui::Div {
@@ -702,21 +800,24 @@ fn panel(viewer: &Viewer, entity: &Entity<Viewer>, open: Panel, cx: &App) -> Any
                     ),
                 ))
         }
-        Panel::About => {
-            let link = "https://github.com/pop-os/cosmic-viewer";
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .child(body(fl!("app-description")))
-                .child(caption(env!("CARGO_PKG_VERSION")))
-                .child(caption("GPL-3.0-only"))
-                .child(
-                    Button::new("repository", fl!("repository"))
-                        .kind(ButtonKind::Text)
-                        .on_click(move |_, _, cx| cx.open_url(link)),
-                )
-        }
+        Panel::About => about(
+            "com.system76.CosmicViewer",
+            fl!("app-name").into(),
+            env!("CARGO_PKG_VERSION"),
+            "GPL-3.0-only",
+            [
+                (
+                    fl!("repository").into(),
+                    "https://github.com/pop-os/cosmic-viewer".to_owned(),
+                ),
+                (
+                    fl!("support").into(),
+                    "https://github.com/pop-os/cosmic-viewer/issues".to_owned(),
+                ),
+            ],
+            cx,
+        )
+        .child(caption(fl!("app-description"))),
     };
     let theme = CosmicTheme::get(cx);
     div()
