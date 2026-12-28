@@ -23,6 +23,12 @@ metainfo-dst := clean(rootdir / prefix) / 'share' / 'metainfo' / metainfo
 icons-src := 'res' / 'icons' / 'hicolor'
 icons-dst := clean(rootdir / prefix) / 'share' / 'icons' / 'hicolor'
 
+# Which front end is built and installed: 'gpui' for the one in gpui/, which needs
+# the cosmic-epoch-gpui checkout around it, or 'iced' for the libcosmic one.
+ui := env('COSMIC_UI', 'gpui')
+gpui-target := absolute_path(env('CARGO_TARGET_DIR', 'target')) / 'gpui'
+install-src := if ui == 'gpui' { gpui-target / 'release' / 'cosmic-viewer' } else { cargo-target-dir / 'release' / name }
+
 # Default recipe which runs `just build-release`
 default: build-release
 
@@ -43,6 +49,7 @@ build-debug *args:
 
 # Compiles with release profile
 build-release *args: (build-debug '--release' args)
+    {{ if ui == 'gpui' { 'cd gpui && cargo build --release --locked --target-dir "' + gpui-target + '"' } else { '' } }}
 
 # Compiles release profile with vendored dependencies
 build-vendored *args: vendor-extract (build-release '--frozen --offline' args)
@@ -64,7 +71,7 @@ run *args:
 
 # Installs files
 install:
-    install -Dm0755 {{bin-src}} {{bin-dst}}
+    install -Dm0755 {{install-src}} {{bin-dst}}
     install -Dm0644 {{desktop-src}} {{desktop-dst}}
     install -Dm0644 {{metainfo-src}} {{metainfo-dst}}
     for size in `ls {{icons-src}}`; do \
