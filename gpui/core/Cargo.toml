@@ -1,0 +1,37 @@
+# The shared image loading and folder navigation, built against the shim.
+[package]
+name = "viewer-core"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[lib]
+path = "../../viewer-core/src/lib.rs"
+
+[[test]]
+name = "nav_scan"
+path = "../../viewer-core/tests/nav_scan.rs"
+
+[[test]]
+name = "image_pipeline"
+path = "../../viewer-core/tests/image_pipeline.rs"
+
+[dependencies]
+cosmic = { package = "cosmic-viewer-shim", path = "../shim" }
+viewer-config = { path = "../config" }
+fast_image_resize = { version = "6.0.0", features = ["image"] }
+image = { version = "0.25.9", features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico", "avif"] }
+kamadak-exif = "0.6.1"
+libheif-rs = { version = "2.7.0", default-features = false, features = ["v1_17"] }
+lru = "0.16.3"
+rayon = "1.11.0"
+resvg = "0.47.0"
+thiserror = "2.0.18"
+tokio = { version = "1.49.0", features = ["rt-multi-thread", "sync", "fs"] }
+turbojpeg = "1.4.0"
+zune-image = "0.5.0"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1.49.0", features = ["rt-multi-thread", "macros"] }

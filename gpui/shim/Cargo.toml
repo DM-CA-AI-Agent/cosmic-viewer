@@ -1,0 +1,13 @@
+# Stands in for libcosmic, so viewer-core and viewer-config compile unchanged.
+[package]
+name = "cosmic-viewer-shim"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[lib]
+name = "cosmic"
+
+[dependencies]
+cosmic-config = { git = "https://github.com/pop-os/libcosmic.git", package = "cosmic-config", features = ["macro"] }

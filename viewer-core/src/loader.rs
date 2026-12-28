@@ -819,6 +819,10 @@ fn load_webp(path: &Path) -> Result<LoadedImage, LoadError> {
     let file = File::open(path)?;
     let reader = BufReader::new(file);
     let decoder = WebPDecoder::new(reader)?;
+    // A still WebP has no animation frames to collect.
+    if !decoder.has_animation() {
+        return load_with_image(path);
+    }
 
     let frames: Vec<Frame> = decoder.into_frames().collect_frames()?;
 
