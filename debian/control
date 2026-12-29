@@ -8,8 +8,11 @@ Build-Depends:
     just (>= 1.13.0),
     pkg-config,
     rust-all,
+    libfontconfig-dev,
     libheif-dev,
+    libwayland-dev,
     libxkbcommon-dev,
+    libxkbcommon-x11-dev,
     nasm,
     zlib1g-dev,
 Standards-Version: 4.6.2

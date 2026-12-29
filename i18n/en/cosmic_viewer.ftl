@@ -123,3 +123,10 @@ startup = Startup
 show-navbar = Show navigation bar on launch
 
 type-here = Type here...
+
+# Text styling and colour
+text-align-left = Left
+text-align-center = Center
+text-align-right = Right
+text-font-default = Default font
+color-custom = Custom

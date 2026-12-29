@@ -1,31 +1,26 @@
-# viewer-core - image IO and data layer: decoding, EXIF, resizing, the
-# thumbnail/full-image cache, and directory scanning. Owns everything between
-# the filesystem and an in-memory decoded image; no widgets or app state.
+# The shared image loading and folder navigation, built against the shim.
 [package]
-version.workspace = true
 name = "viewer-core"
-description.workspace = true
-edition.workspace = true
-authors.workspace = true
-repository.workspace = true
-license.workspace = true
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
 
 [dependencies]
-libcosmic.workspace = true
-fast_image_resize.workspace = true
-image.workspace = true
-kamadak-exif.workspace = true
-libheif-rs.workspace = true
-lru.workspace = true
-rayon.workspace = true
-resvg.workspace = true
-turbojpeg.workspace = true
-zune-image.workspace = true
-
+cosmic = { package = "cosmic-viewer-shim", path = "../shim" }
 viewer-config = { path = "../viewer-config" }
+fast_image_resize = { version = "6.0.0", features = ["image"] }
+image = { version = "0.25.9", features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico", "avif"] }
+kamadak-exif = "0.6.1"
+libheif-rs = { version = "2.7.0", default-features = false, features = ["v1_17"] }
+lru = "0.16.3"
+rayon = "1.11.0"
+resvg = "0.47.0"
+thiserror = "2.0.18"
+tokio = { version = "1.49.0", features = ["rt-multi-thread", "sync", "fs"] }
+turbojpeg = "1.4.0"
+zune-image = "0.5.0"
 
-thiserror.workspace = true
-tokio.workspace = true
-
-[lints]
-workspace = true
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1.49.0", features = ["rt-multi-thread", "macros"] }
